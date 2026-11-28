@@ -175,16 +175,22 @@ class OrquestradorMercurio:
         from analise.metricas import AnalisadorMetricas
         from conhecimento.calendario_eventos import CalendarioEventos
 
-        calendario   = CalendarioEventos()
-        alertas_cal  = calendario.gerar_alerta_texto()
-        metricas     = AnalisadorMetricas()
+        calendario      = CalendarioEventos()
+        alertas_cal     = calendario.gerar_alerta_texto()
+
+        metricas        = AnalisadorMetricas()
         resumo_metricas = metricas.avaliar(dados_loja)
+
+        competitiva     = AnalisadorCompetitivo()
+        concorrentes    = dados_loja.get("concorrentes", [])
+        intel_comp      = competitiva.comparar(dados_loja, concorrentes) if concorrentes else ""
 
         prompt = (
             PROMPT_ANALISE_CONTA
             + f"\n\nDADOS DA CONTA:\n{texto_loja}"
             + f"\n\nAVALIAÇÃO AUTOMÁTICA DE MÉTRICAS:\n{resumo_metricas}"
             + f"\n\nALERTAS DE CALENDÁRIO:\n{alertas_cal}"
+            + (f"\n\nINTELIGÊNCIA COMPETITIVA:\n{intel_comp}" if intel_comp else "")
         )
         return self._claude(prompt, modelo=self.MODEL)
 

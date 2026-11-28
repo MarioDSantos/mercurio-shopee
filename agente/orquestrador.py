@@ -40,7 +40,12 @@ class OrquestradorMercurio:
     MODEL_EXTRACAO  = "claude-haiku-5-5"   # extração simples (keywords, listas)
     MODEL           = "claude-sonnet-4-6"  # análises estruturadas e planejamento
     MODEL_DETALHADO = "claude-opus-5-5"    # síntese complexa (relatório final)
-    MAX_TOKENS = 8192
+
+    # Orçamentos de tokens por etapa (thinking + output)
+    MAX_TOKENS          = 8192  # fallback genérico
+    MAX_TOKENS_ANALISE  = 6000  # diagnóstico: thinking profundo + saída estruturada
+    MAX_TOKENS_PLANO    = 3000  # plano JSON: thinking breve + array de ações
+    MAX_TOKENS_RELATORIO= 6000  # relatório executivo: síntese Opus
 
     def __init__(self, api_key: Optional[str] = None):
         self.client = anthropic.Anthropic(
@@ -192,7 +197,13 @@ class OrquestradorMercurio:
             + f"\n\nALERTAS DE CALENDÁRIO:\n{alertas_cal}"
             + (f"\n\nINTELIGÊNCIA COMPETITIVA:\n{intel_comp}" if intel_comp else "")
         )
-        return self._claude(prompt, modelo=self.MODEL)
+        return self._claude(
+            prompt,
+            modelo=self.MODEL,
+            pensamento=True,
+            esforco="high",
+            max_tokens=self.MAX_TOKENS_ANALISE,
+        )
 
     def _montar_plano(self, diagnostico: str, dados_loja: dict) -> list[dict]:
         """
@@ -207,7 +218,13 @@ class OrquestradorMercurio:
             + f"\n\nDIAGNÓSTICO:\n{diagnostico}"
             + f"\n\nPRODUTOS:\n{produtos_txt}"
         )
-        resposta = self._claude(prompt, modelo=self.MODEL)
+        resposta = self._claude(
+            prompt,
+            modelo=self.MODEL,
+            pensamento=True,
+            esforco="low",
+            max_tokens=self.MAX_TOKENS_PLANO,
+        )
 
         # Tentar parsear JSON do plano; fallback para lista vazia
         try:
@@ -283,7 +300,13 @@ class OrquestradorMercurio:
             PROMPT_RELATORIO_CICLO
             + f"\n\nCONTEXTO DO CICLO:\n{json.dumps(contexto, ensure_ascii=False, indent=2)}"
         )
-        relatorio = self._claude(prompt, modelo=self.MODEL_DETALHADO)
+        relatorio = self._claude(
+            prompt,
+            modelo=self.MODEL_DETALHADO,
+            pensamento=True,
+            esforco="medium",
+            max_tokens=self.MAX_TOKENS_RELATORIO,
+        )
         self.relatorio.salvar(nome_loja, relatorio)
         return relatorio
 
@@ -291,16 +314,42 @@ class OrquestradorMercurio:
     # HELPERS
     # ──────────────────────────────────────────────────────────
 
-    def _claude(self, mensagem: str, modelo: Optional[str] = None) -> str:
-        modelo = modelo or self.MODEL
+    def _claude(
+        self,
+        mensagem: str,
+        modelo: Optional[str] = None,
+        pensamento: bool = False,
+        esforco: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+    ) -> str:
+        """
+        Chama Claude com parâmetros opcionais de raciocínio e esforço.
+
+        pensamento=True → ativa adaptive thinking (Sonnet 4.6+ precisa explícito).
+        esforco        → "low" | "medium" | "high" | "max" via output_config.
+        max_tokens     → sobrescreve o padrão; deve acomodar thinking + saída.
+        """
+        modelo     = modelo or self.MODEL
+        max_tokens = max_tokens or self.MAX_TOKENS
+
+        params: dict = dict(
+            model=modelo,
+            max_tokens=max_tokens,
+            system=SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": mensagem}],
+        )
+        if pensamento:
+            params["thinking"] = {"type": "adaptive"}
+        if esforco:
+            params["output_config"] = {"effort": esforco}
+
         try:
-            response = self.client.messages.create(
-                model=modelo,
-                max_tokens=self.MAX_TOKENS,
-                system=SYSTEM_PROMPT,
-                messages=[{"role": "user", "content": mensagem}],
-            )
-            return response.content[0].text
+            response = self.client.messages.create(**params)
+            # Thinking blocks vêm antes do texto; percorre até achar o bloco de texto.
+            for block in response.content:
+                if getattr(block, "type", None) == "text":
+                    return block.text
+            return ""
         except anthropic.APIError as e:
             return f"[Erro API Claude: {e}]"
 

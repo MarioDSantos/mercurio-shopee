@@ -1,0 +1,10 @@
+.env
+__pycache__/
+*.pyc
+*.pyo
+dados/historico/
+dados/relatorios/
+dados/aprovacoes/
+dados/mercurio.log
+.venv/
+venv/

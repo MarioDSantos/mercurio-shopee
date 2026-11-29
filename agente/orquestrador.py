@@ -175,9 +175,11 @@ class OrquestradorMercurio:
     # ──────────────────────────────────────────────────────────
 
     def _analisar(self, texto_loja: str, dados_loja: dict) -> str:
-        """Diagnóstico completo da conta: saúde, produtos, concorrentes."""
+        """Diagnóstico completo da conta: saúde, produtos, ranking, gaps competitivos."""
         from analise.competitiva import AnalisadorCompetitivo
+        from analise.analise_gaps import AnalisadorGaps
         from analise.metricas import AnalisadorMetricas
+        from analise.ranking import AnalisadorRanking
         from conhecimento.calendario_eventos import CalendarioEventos
 
         calendario      = CalendarioEventos()
@@ -186,16 +188,110 @@ class OrquestradorMercurio:
         metricas        = AnalisadorMetricas()
         resumo_metricas = metricas.avaliar(dados_loja)
 
-        competitiva     = AnalisadorCompetitivo()
-        concorrentes    = dados_loja.get("concorrentes", [])
-        intel_comp      = competitiva.comparar(dados_loja, concorrentes) if concorrentes else ""
+        # ── Saúde da loja (ranking) ───────────────────────────────
+        ranking  = AnalisadorRanking()
+        saude    = ranking.avaliar_saude_loja(
+            taxa_resposta       = dados_loja.get("taxa_resposta"),
+            tempo_resposta_horas= dados_loja.get("tempo_resposta_horas"),
+            envio_prazo         = dados_loja.get("envio_prazo"),
+            taxa_cancelamento   = dados_loja.get("taxa_cancelamento"),
+            taxa_devolucao      = dados_loja.get("taxa_devolucao"),
+            pontos_penalizacao  = dados_loja.get("pontos_penalizacao"),
+        )
+        resumo_saude = ranking.gerar_resumo_texto(saude)
+
+        # ── Métricas e checklist por produto (top 5) ─────────────
+        produtos = dados_loja.get("produtos", [])[:5]
+        resumo_produtos = []
+        for p in produtos:
+            nome = p.get("nome") or p.get("titulo", "?")
+
+            metricas_p = ranking.avaliar_metricas_produto(
+                ctr             = p.get("ctr"),
+                taxa_conversao  = p.get("taxa_conversao"),
+                total_reviews   = p.get("total_reviews"),
+                avaliacao_media = p.get("avaliacao"),
+            )
+            checklist = ranking.auditar_anuncio_campeao(
+                titulo             = p.get("titulo", ""),
+                num_fotos          = p.get("num_fotos", 0),
+                tem_video          = p.get("tem_video", False),
+                tem_descricao      = p.get("tem_descricao", False),
+                keyword_principal  = p.get("keyword_principal", ""),
+            )
+            ads = ranking.avaliar_prontidao_ads(
+                titulo             = p.get("titulo", ""),
+                num_fotos          = p.get("num_fotos", 0),
+                tem_video          = p.get("tem_video", False),
+                atributos_preenchidos = bool(p.get("pct_atributos_preenchidos", 0) >= 80),
+                avaliacao_media    = p.get("avaliacao", 0.0),
+                total_reviews      = p.get("total_reviews", 0),
+            )
+            bloco = (
+                f"**{nome}**\n"
+                + ranking.gerar_resumo_texto(metricas_p)
+                + f"\nAds: {ads['recomendacao']} (score {ads['score']})"
+                + (f" — bloqueios: {'; '.join(ads['bloqueios'])}" if ads["bloqueios"] else "")
+                + f"\nChecklist: {checklist['pontuacao_base']}/{checklist['criterios_verificados']} critérios ok"
+            )
+            resumo_produtos.append(bloco)
+
+        # ── Inteligência competitiva (gaps estruturados) ──────────
+        concorrentes = dados_loja.get("concorrentes", [])
+        intel_comp   = ""
+        if concorrentes:
+            competitiva = AnalisadorCompetitivo()
+            intel_comp  = competitiva.comparar(dados_loja, concorrentes)
+
+            # Gap de títulos: produto principal vs titulos dos concorrentes
+            titulo_conta        = (produtos[0].get("titulo", "") if produtos else "")
+            titulos_concorrentes = [c.get("titulo_produto", "") for c in concorrentes if c.get("titulo_produto")]
+            precos_concorrentes  = [c.get("preco_medio", 0) for c in concorrentes if c.get("preco_medio")]
+            fretes_concorrentes  = [c.get("frete_gratis", False) for c in concorrentes]
+            fotos_media_conc     = (
+                sum(c.get("qtd_fotos", 0) for c in concorrentes) / len(concorrentes)
+                if concorrentes else 0.0
+            )
+            pct_video_conc = (
+                sum(1 for c in concorrentes if c.get("tem_video")) / len(concorrentes) * 100
+                if concorrentes else 0.0
+            )
+
+            analisador_gaps = AnalisadorGaps()
+            todos_gaps      = []
+            if titulo_conta and titulos_concorrentes:
+                todos_gaps += analisador_gaps.analisar_gap_titulo(titulo_conta, titulos_concorrentes)
+            preco_conta = dados_loja.get("preco_medio", 0)
+            if preco_conta and precos_concorrentes:
+                todos_gaps += analisador_gaps.analisar_gap_preco(
+                    preco_conta,
+                    precos_concorrentes,
+                    tem_frete_gratis_conta     = dados_loja.get("frete_gratis", False),
+                    fretes_gratis_concorrentes = fretes_concorrentes,
+                )
+            if produtos:
+                p0 = produtos[0]
+                todos_gaps += analisador_gaps.analisar_gap_imagens(
+                    qtd_imagens_conta                = p0.get("num_fotos", 0),
+                    tem_video_conta                  = p0.get("tem_video", False),
+                    tem_infografico_conta            = p0.get("tem_infografico", False),
+                    qtd_imagens_media_concorrentes   = fotos_media_conc,
+                    pct_concorrentes_com_video       = pct_video_conc,
+                    pct_concorrentes_com_infografico = 0.0,
+                )
+            if todos_gaps:
+                nome_loja  = dados_loja.get("nome_loja", "conta")
+                plano_gaps = analisador_gaps.gerar_plano_replicacao(todos_gaps, nome_loja)
+                intel_comp += f"\n\n{plano_gaps}"
 
         prompt = (
             PROMPT_ANALISE_CONTA
             + f"\n\nDADOS DA CONTA:\n{texto_loja}"
             + f"\n\nAVALIAÇÃO AUTOMÁTICA DE MÉTRICAS:\n{resumo_metricas}"
+            + f"\n\nSAÚDE DA LOJA (RANKING):\n{resumo_saude}"
+            + (f"\n\nANÁLISE POR PRODUTO:\n" + "\n\n".join(resumo_produtos) if resumo_produtos else "")
             + f"\n\nALERTAS DE CALENDÁRIO:\n{alertas_cal}"
-            + (f"\n\nINTELIGÊNCIA COMPETITIVA:\n{intel_comp}" if intel_comp else "")
+            + (f"\n\nINTELIGÊNCIA COMPETITIVA + PLANO DE GAPS:\n{intel_comp}" if intel_comp else "")
         )
         return self._claude(
             prompt,
